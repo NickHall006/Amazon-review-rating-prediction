@@ -1,9 +1,11 @@
 #install.packages("tidyverse")
 #install.packages("tidytext")
 #install.packages("textdata")
+#install.packages("caret")
 library(tidyverse)
 library(tidytext)
 library(textdata)
+library(caret)
 
 # ---- Load data ----
 if (!file.exists("reviews_sample.csv")) {
@@ -161,3 +163,64 @@ negated %>%
 
 ggsave("negated_words.png", width = 7, height = 5)
 
+#bing score per review
+review_bing <- tokens %>%
+  inner_join(get_sentiments("bing"), by = "word") %>%
+  group_by(review_id) %>%
+  summarise(pct_positive = mean(sentiment == "positive"), .groups = "drop")
+
+#negated words per review
+review_negations <- bigrams_separated %>%
+  filter(word1 %in% negation_words | str_detect(word1, "n't$")) %>%
+  inner_join(get_sentiments("afinn"), by = c("word2" = "word")) %>%
+  group_by(review_id) %>%
+  summarise(negated_score = sum(value), .groups = "drop")
+
+#put it all together
+review_scores <- reviews %>%
+  select(review_id, Score) %>%
+  left_join(review_afinn, by = c("review_id", "Score")) %>%
+  left_join(review_bing, by = "review_id") %>%
+  left_join(review_negations, by = "review_id")
+
+summary(review_scores)
+
+#fill in reviews with no sentiment words as neutral
+review_scores <- review_scores %>%
+  replace_na(list(afinn_score = 0,
+                  pct_positive = 0.5,
+                  negated_score = 0))
+
+summary(review_scores)
+
+#baseline: how far off is always guessing 5 stars
+baseline_rmse <- sqrt(mean((review_scores$Score - 5)^2))
+baseline_rmse
+
+#model 1: single-word sentiment only
+model1 <- lm(Score ~ afinn_score + pct_positive, data = review_scores)
+summary(model1)
+
+#model 2: add the negation score
+model2 <- lm(Score ~ afinn_score + pct_positive + negated_score, data = review_scores)
+summary(model2)
+
+#cross-validation: test both models on reviews they didn't train on
+ctrl <- trainControl(method = "cv", number = 5)
+
+set.seed(42)
+cv_model1 <- train(Score ~ afinn_score + pct_positive,
+                   data = review_scores, method = "lm", trControl = ctrl)
+
+set.seed(42)
+cv_model2 <- train(Score ~ afinn_score + pct_positive + negated_score,
+                   data = review_scores, method = "lm", trControl = ctrl)
+
+cv_model1$results
+cv_model2$results
+
+#did model 2 beat model 1 in every fold?
+tibble(fold = cv_model1$resample$Resample,
+       model1_rmse = cv_model1$resample$RMSE,
+       model2_rmse = cv_model2$resample$RMSE) %>%
+  mutate(model2_better = model2_rmse < model1_rmse)
